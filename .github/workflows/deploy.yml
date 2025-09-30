@@ -1,0 +1,79 @@
+name: CI/CD - Build & Deploy to ECS
+
+on:
+  push:
+    branches:
+      - main
+
+env:
+  IMAGE_REPO: myapp
+  CLUSTER_NAME: myapp-cluster
+  SERVICE_NAME: myapp-service
+  TASK_FAMILY: myapp-task
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v2
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v1
+
+      - name: Build, tag, and push Docker image to ECR
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          tags: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.${{ secrets.AWS_REGION }}.amazonaws.com/${{ env.IMAGE_REPO }}:${{ github.sha }}
+          # optionally create 'latest' tag too:
+          # tags: |
+          #   ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.${{ secrets.AWS_REGION }}.amazonaws.com/${{ env.IMAGE_REPO }}:latest
+          #   ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.${{ secrets.AWS_REGION }}.amazonaws.com/${{ env.IMAGE_REPO }}:${{ github.sha }}
+
+      - name: Install jq (for JSON processing)
+        run: sudo apt-get update && sudo apt-get install -y jq
+
+      - name: Prepare new task definition and register it
+        env:
+          IMAGE_URI: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.${{ secrets.AWS_REGION }}.amazonaws.com/${{ env.IMAGE_REPO }}:${{ github.sha }}
+        run: |
+          echo "Fetching current task definition..."
+          aws ecs describe-task-definition --task-definition ${{ env.TASK_FAMILY }} > taskdef.json
+
+          echo "Parsing current task definition and creating a new one with the updated image..."
+          jq --arg IMAGE "$IMAGE_URI" \
+            '.taskDefinition.containerDefinitions[0].image=$IMAGE
+             | { family: .taskDefinition.family,
+                 containerDefinitions: .taskDefinition.containerDefinitions,
+                 networkMode: .taskDefinition.networkMode,
+                 requiresCompatibilities: .taskDefinition.requiresCompatibilities,
+                 cpu: .taskDefinition.cpu,
+                 memory: .taskDefinition.memory,
+                 executionRoleArn: .taskDefinition.executionRoleArn,
+                 taskRoleArn: .taskDefinition.taskRoleArn
+               }' taskdef.json > new-task-def.json
+
+          echo "Registering new task definition..."
+          REGISTERED=$(aws ecs register-task-definition --cli-input-json file://new-task-def.json)
+          echo "Registered task definition: $REGISTERED"
+          NEW_TASK_DEF_ARN=$(echo $REGISTERED | jq -r '.taskDefinition.taskDefinitionArn')
+          echo "New task def ARN: $NEW_TASK_DEF_ARN"
+
+          echo "Updating service to use new task definition..."
+          aws ecs update-service --cluster ${{ env.CLUSTER_NAME }} --service ${{ env.SERVICE_NAME }} --task-definition $NEW_TASK_DEF_ARN --force-new-deployment
+
+      - name: Confirm deployment started
+        run: |
+          echo "Describe service (returns deployment info):"
+          aws ecs describe-services --cluster ${{ env.CLUSTER_NAME }} --services ${{ env.SERVICE_NAME }}
